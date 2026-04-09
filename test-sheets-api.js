@@ -1,4 +1,5 @@
 const { google } = require('googleapis');
+const { HttpsProxyAgent } = require('https-proxy-agent');
 
 const credentials = {
   type: "service_account",
@@ -11,8 +12,21 @@ const credentials = {
   token_uri: "https://oauth2.googleapis.com/token",
 };
 
+const SPREADSHEET_ID = '10KAE7oNt1cqhGxbZ2r_uqAyvb_dvlIc41XDG9eZmgS8';
+
 async function testSheetsAPI() {
   console.log("=== Google Sheets API Test ===\n");
+
+  // Configure proxy if available
+  const proxyUrl = process.env.HTTPS_PROXY || process.env.https_proxy;
+  let httpOptions = {};
+  if (proxyUrl) {
+    console.log("   Using proxy:", proxyUrl.substring(0, 50) + '...');
+    const agent = new HttpsProxyAgent(proxyUrl);
+    httpOptions = { agent };
+    // Set the http agent on the google client
+    google.options({ http2: false });
+  }
 
   // Step 1: Authenticate
   console.log("1. Authenticating with service account...");
@@ -25,140 +39,103 @@ async function testSheetsAPI() {
   });
 
   const authClient = await auth.getClient();
-  console.log("   ✓ Authentication successful\n");
+  console.log("   Authentication successful\n");
 
   const sheets = google.sheets({ version: 'v4', auth: authClient });
   const drive = google.drive({ version: 'v3', auth: authClient });
 
-  // Step 2: Test access to the existing spreadsheet
-  const existingSpreadsheetId = '10KAE7oNt1cqhGxbZ2r_uqAyvb_dvlIc41XDG9eZmgS8';
-  console.log("2. Testing access to your existing spreadsheet...");
+  // Step 2: Test reading the existing spreadsheet
+  console.log("2. Reading your existing spreadsheet...");
   try {
-    const existingRead = await sheets.spreadsheets.values.get({
-      spreadsheetId: existingSpreadsheetId,
+    const meta = await sheets.spreadsheets.get({
+      spreadsheetId: SPREADSHEET_ID,
+      fields: 'properties.title,sheets.properties.title',
+    });
+    console.log(`   Title: "${meta.data.properties.title}"`);
+    console.log(`   Sheets: ${meta.data.sheets.map(s => s.properties.title).join(', ')}`);
+
+    const readResponse = await sheets.spreadsheets.values.get({
+      spreadsheetId: SPREADSHEET_ID,
       range: 'A1:Z10',
     });
-    console.log("   ✓ READ access confirmed on existing sheet");
-    if (existingRead.data.values && existingRead.data.values.length > 0) {
-      console.log(`   ✓ Found ${existingRead.data.values.length} rows of data:`);
-      existingRead.data.values.forEach(row => {
+    if (readResponse.data.values && readResponse.data.values.length > 0) {
+      console.log(`   Found ${readResponse.data.values.length} rows:`);
+      readResponse.data.values.forEach(row => {
         console.log(`     | ${row.join(' | ')} |`);
       });
     } else {
-      console.log("   ✓ Sheet is empty (no data yet)");
+      console.log("   Sheet is empty");
     }
+    console.log("   READ: OK\n");
+  } catch (err) {
+    console.log(`   READ FAILED: ${err.message}`);
+    if (err.response && err.response.data) {
+      console.log(`   Details:`, JSON.stringify(err.response.data.error || err.response.data, null, 2));
+    }
+    console.log();
+  }
 
-    // Try writing a test row
-    const testWrite = await sheets.spreadsheets.values.append({
-      spreadsheetId: existingSpreadsheetId,
+  // Step 3: Test writing to the existing spreadsheet
+  console.log("3. Writing a test row to your spreadsheet...");
+  try {
+    const appendResponse = await sheets.spreadsheets.values.append({
+      spreadsheetId: SPREADSHEET_ID,
       range: 'A:Z',
       valueInputOption: 'USER_ENTERED',
       requestBody: {
         values: [['API Test', 'Write Access Confirmed', new Date().toISOString()]],
       },
     });
-    console.log(`   ✓ WRITE access confirmed - appended to: ${testWrite.data.updates.updatedRange}`);
-    console.log();
+    console.log(`   Appended to: ${appendResponse.data.updates.updatedRange}`);
+    console.log("   WRITE: OK\n");
   } catch (err) {
-    console.log(`   ✗ Cannot access existing sheet: ${err.message}`);
-    if (err.response) {
-      console.log(`     Status: ${err.response.status}`);
-      console.log(`     Hint: Share the sheet with: ${credentials.client_email}`);
+    console.log(`   WRITE FAILED: ${err.message}`);
+    if (err.response && err.response.data) {
+      console.log(`   Details:`, JSON.stringify(err.response.data.error || err.response.data, null, 2));
     }
     console.log();
   }
 
-  // Step 3: Create a new spreadsheet
-  console.log("3. Creating a new test spreadsheet...");
-  const createResponse = await sheets.spreadsheets.create({
-    requestBody: {
-      properties: {
-        title: 'API Test Spreadsheet - ' + new Date().toISOString(),
+  // Step 4: Create a new spreadsheet to test full API access
+  console.log("4. Creating a new test spreadsheet...");
+  let newSpreadsheetId;
+  try {
+    const createResponse = await sheets.spreadsheets.create({
+      requestBody: {
+        properties: { title: 'API Test - ' + new Date().toISOString() },
+        sheets: [{ properties: { title: 'TestSheet' } }],
       },
-      sheets: [{ properties: { title: 'TestSheet' } }],
-    },
-  });
+    });
+    newSpreadsheetId = createResponse.data.spreadsheetId;
+    console.log(`   Created: ${newSpreadsheetId}`);
+    console.log("   CREATE: OK\n");
+  } catch (err) {
+    console.log(`   CREATE FAILED: ${err.message}`);
+    if (err.response && err.response.data) {
+      console.log(`   Details:`, JSON.stringify(err.response.data.error || err.response.data, null, 2));
+    }
+    console.log();
+  }
 
-  const spreadsheetId = createResponse.data.spreadsheetId;
-  const spreadsheetUrl = createResponse.data.spreadsheetUrl;
-  console.log(`   ✓ Created spreadsheet: ${spreadsheetId}`);
-  console.log(`   ✓ URL: ${spreadsheetUrl}\n`);
+  // Step 5: Clean up
+  if (newSpreadsheetId) {
+    console.log("5. Cleaning up test spreadsheet...");
+    try {
+      await drive.files.delete({ fileId: newSpreadsheetId });
+      console.log("   Deleted test spreadsheet");
+      console.log("   DELETE: OK\n");
+    } catch (err) {
+      console.log(`   DELETE FAILED: ${err.message}\n`);
+    }
+  }
 
-  // Step 4: Write data
-  console.log("4. Writing data to the spreadsheet...");
-  const writeResponse = await sheets.spreadsheets.values.update({
-    spreadsheetId,
-    range: 'TestSheet!A1:C3',
-    valueInputOption: 'USER_ENTERED',
-    requestBody: {
-      values: [
-        ['Name', 'Role', 'Status'],
-        ['Claude', 'AI Assistant', 'Active'],
-        ['Test', 'API Verification', 'Complete'],
-      ],
-    },
-  });
-  console.log(`   ✓ Updated ${writeResponse.data.updatedCells} cells\n`);
-
-  // Step 5: Read data back
-  console.log("5. Reading data back from the spreadsheet...");
-  const readResponse = await sheets.spreadsheets.values.get({
-    spreadsheetId,
-    range: 'TestSheet!A1:C3',
-  });
-  console.log("   ✓ Data read successfully:");
-  readResponse.data.values.forEach(row => {
-    console.log(`     | ${row.join(' | ')} |`);
-  });
-  console.log();
-
-  // Step 6: Append data
-  console.log("6. Appending a new row...");
-  const appendResponse = await sheets.spreadsheets.values.append({
-    spreadsheetId,
-    range: 'TestSheet!A:C',
-    valueInputOption: 'USER_ENTERED',
-    requestBody: {
-      values: [['Appended', 'Row', new Date().toISOString()]],
-    },
-  });
-  console.log(`   ✓ Appended to range: ${appendResponse.data.updates.updatedRange}\n`);
-
-  // Step 7: List files to confirm Drive access
-  console.log("7. Listing spreadsheets owned by service account...");
-  const fileList = await drive.files.list({
-    q: "mimeType='application/vnd.google-apps.spreadsheet'",
-    fields: 'files(id, name, createdTime)',
-    pageSize: 5,
-  });
-  console.log(`   ✓ Found ${fileList.data.files.length} spreadsheet(s):`);
-  fileList.data.files.forEach(f => {
-    console.log(`     - ${f.name} (${f.id})`);
-  });
-  console.log();
-
-  // Step 8: Delete the test spreadsheet
-  console.log("8. Cleaning up - deleting test spreadsheet...");
-  await drive.files.delete({ fileId: spreadsheetId });
-  console.log("   ✓ Test spreadsheet deleted\n");
-
-  console.log("=== All tests passed! ===");
-  console.log("\nSummary:");
-  console.log("  ✓ Authentication: OK");
-  console.log("  ✓ Create spreadsheet: OK");
-  console.log("  ✓ Write data: OK");
-  console.log("  ✓ Read data: OK");
-  console.log("  ✓ Append data: OK");
-  console.log("  ✓ Drive file listing: OK");
-  console.log("  ✓ Delete spreadsheet: OK");
-  console.log("\nThe service account can fully access and edit Google Sheets via API.");
+  console.log("=== Test Complete ===");
 }
 
 testSheetsAPI().catch(err => {
-  console.error("\n✗ ERROR:", err.message);
-  if (err.response) {
-    console.error("  Status:", err.response.status);
-    console.error("  Data:", JSON.stringify(err.response.data, null, 2));
+  console.error("\nFATAL ERROR:", err.message);
+  if (err.response && err.response.data) {
+    console.error("Details:", JSON.stringify(err.response.data.error || err.response.data, null, 2));
   }
   process.exit(1);
 });
